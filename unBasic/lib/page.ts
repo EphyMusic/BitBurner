@@ -2,7 +2,12 @@ export async function main(ns: NS) {
 	ns.ramOverride(1.6)
 	const man = "Page: pages unBasic script." +
 	"\nSwitch display page: -r for Root Page | -u for Unroot Page | -p for Proxy Page | -h for Hacknet Page" +
-	"\nCommands: --set <serverHostname> <property:state|target> <value; state: HACK | GROW | USEPROXY, target: targetHostname>"
+	"\nCommands: --set <serverHostname> <property:state|target> <value; state: HACK | GROW | USEPROXY, target: targetHostname>" + 
+	"\n--read <serverHostname> <property>" +
+	"\n--exit" +
+	"\n--restart" +
+	"\n--hnet" +
+	"\n--dNet kill (stop scripts on heartbeat-equipped darknet servers)";
 	const page = "/unBasic/cfg/page.txt"
 	const cmd = "/unBasic/cfg/cmd.txt"
 	if (ns.args.length === 0) {
@@ -54,15 +59,36 @@ export async function main(ns: NS) {
 		
 		case "--restart":
 			ns.write(cmd, `exit`, "w");
-			await ns.sleep(100)
-			ns.ramOverride(2.6)
-			ns.run('/unBasic/unbasic.ts')
-			ns.exit();
+			await ns.sleep(500)
+			ns.ramOverride(3.6)
+			ns.spawn('/unBasic/unbasic.ts', {spawnDelay: 0})
 
 		case "--hnet":
 			ns.write(cmd, `toggleHnet`, "w");
 			ns.exit();
-			
+
+		case "--dNet":
+			if (ns.args[1] !== "kill" || ns.args.length !== 2) {
+				ns.tprint("Usage: page --dNet kill");
+				return;
+			}
+			ns.ramOverride(1.7);
+			if (!ns.isRunning("Silens/Launch.ts", "home")) {
+				ns.tprint("Silens launcher is not running on home; darknet reset was not requested.");
+				return;
+			}
+			if (!ns.port.tryWrite(667, { type: "silens-shutdown", time: Date.now() })) {
+				ns.tprint("Darknet reset was not requested: heartbeat port 667 is full.");
+				return;
+			}
+			ns.tprint("Darknet reset requested.");
+			return;
+		
+		case "--bd":
+			await ns.sleep(500)
+			ns.ramOverride(3.6)
+			ns.spawn("unBasic/lib/bd.ts", {spawnDelay: 100})
+
 		default:
 			ns.tprint(man);
 			ns.exit();

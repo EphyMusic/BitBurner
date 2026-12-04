@@ -1,6 +1,4 @@
-
-import { ns } from `@ns`;
-export async function main(ns) {
+export async function main(ns:NS) {
     ns.disableLog("ALL")
     const allServers = scanAll(ns, "home");
     let rootedServers = colorize(`\n___Backdoor?___`, 50, 150, 255);
@@ -31,10 +29,10 @@ export async function main(ns) {
     ns.exit()
 }
 
-function scanAll(ns, start = "home") {
-    const visited = new Map();
+function scanAll(ns:NS, start = "home") {
+    const visited = new Map<string, { sName: string, path: string[] }>();
     
-    function dfs(host, path = []) {
+    function dfs(host:string, path:string[] = []) {
         const fullPath = [...path, host];
         visited.set(host, { sName: host, path: fullPath });
         
@@ -50,32 +48,32 @@ function scanAll(ns, start = "home") {
 }
 
 //color
-function colorize(text, r, g, b) {
+function colorize(text:string, r:number, g:number, b:number) {
     return `${rgbToAnsiFg(r, g, b)}${text}${ANSI.reset}`;
 }
 
-function colorizeBg(text, bgR, bgG, bgB, fgR = 255, fgG = 255, fgB = 255) {
+function colorizeBg(text:string, bgR:number, bgG:number, bgB:number, fgR:number = 255, fgG:number = 255, fgB:number = 255) {
     return `${rgbToAnsiBg(bgR, bgG, bgB)}${rgbToAnsiFg(fgR, fgG, fgB)}${text}${ANSI.reset}`;
 }
 
-function tag(text, bgR, bgG, bgB, fgR = 0, fgG = 0, fgB = 0) {
+function tag(text:string, bgR:number, bgG:number, bgB:number, fgR:number = 0, fgG:number = 0, fgB:number = 0) {
     return colorizeBg(` ${text} `, bgR, bgG, bgB, fgR, fgG, fgB);
 }
 
 const ANSI = {
     reset: "\x1b[0m",
-    fgRgb: (r, g, b) => `\x1b[38;2;${r};${g};${b}m`,
-    bgRgb: (r, g, b) => `\x1b[48;2;${r};${g};${b}m`,
+    fgRgb: (r:number, g:number, b:number) => `\x1b[38;2;${r};${g};${b}m`,
+    bgRgb: (r:number, g:number, b:number) => `\x1b[48;2;${r};${g};${b}m`,
 };
 
-function clampByte(n) {
+function clampByte(n:number) {
     return Math.max(0, Math.min(255, Math.round(n)));
 }
 
-function rgbToAnsiFg(r, g, b) {
+function rgbToAnsiFg(r:number, g:number, b:number) {
     return ANSI.fgRgb(clampByte(r), clampByte(g), clampByte(b));
 }
 
-function rgbToAnsiBg(r, g, b) {
+function rgbToAnsiBg(r:number, g:number, b:number) {
     return ANSI.bgRgb(clampByte(r), clampByte(g), clampByte(b));
 }
