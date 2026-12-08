@@ -120,6 +120,50 @@ export function getLockAlphabet(format:string): string | undefined {
 	}
 }
 
+export type MastermindFeedback = { guess:string, exact:number };
+
+export function getMastermindCandidate(counts:ReadonlyMap<string, number>, feedback:readonly MastermindFeedback[],
+	failed:ReadonlySet<string>): string | undefined {
+	const chars = [...counts.keys()];
+	const remaining = chars.map((char) => counts.get(char)!);
+	const length = remaining.reduce((sum, count) => sum + count, 0);
+	const matches = feedback.map(() => 0);
+	const suffixCounts = feedback.map(({ guess }) => {
+		const suffix = Array.from({ length: length + 1 }, () => chars.map(() => 0));
+		for (let position = length - 1; position >= 0; position--) {
+			suffix[position] = [...suffix[position + 1]];
+			const index = chars.indexOf(guess[position]);
+			if (index !== -1) suffix[position][index]++;
+		}
+		return suffix;
+	});
+
+	function search(prefix:string): string | undefined {
+		const position = prefix.length;
+		if (position === length) return failed.has(prefix) ? undefined : prefix;
+		for (let index = 0; index < chars.length; index++) {
+			if (remaining[index] === 0) continue;
+			const char = chars[index];
+			remaining[index]--;
+			let possible = true;
+			for (let i = 0; i < feedback.length; i++) {
+				if (feedback[i].guess[position] === char) matches[i]++;
+				const maxExtra = remaining.reduce((sum, count, j) =>
+					sum + Math.min(count, suffixCounts[i][position + 1][j]), 0);
+				if (matches[i] > feedback[i].exact || matches[i] + maxExtra < feedback[i].exact) possible = false;
+			}
+			const candidate = possible ? search(prefix + char) : undefined;
+			for (let i = 0; i < feedback.length; i++) {
+				if (feedback[i].guess[position] === char) matches[i]--;
+			}
+			remaining[index]++;
+			if (candidate !== undefined) return candidate;
+		}
+	}
+
+	return search("");
+}
+
 export function* permutations(value:string): Generator<string> {
 	const counts = new Map<string, number>();
 	for (const char of value) counts.set(char, (counts.get(char) ?? 0) + 1);
@@ -205,4 +249,10 @@ export function decodeNumerals(numerals:string): string {
 		prev = current;
 	}
 	return result.toString();
+}
+
+export function percentBar(percentage: number, length: number = 20): string {
+	const filledLength = Math.round(length * percentage);
+	const emptyLength = length - filledLength;
+	return `[${"█".repeat(filledLength)}${" ".repeat(emptyLength)}] ${Math.round(percentage * 100)}%`;
 }

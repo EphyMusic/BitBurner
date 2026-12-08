@@ -1,4 +1,49 @@
 export const LOG_PORT = 666;
+export const HEARTBEAT_PORT = 667;
+export const STATUS_FILE = "/Silens/status.txt";
+
+export type ShutdownRequest = { type:"silens-shutdown", time:number };
+
+export function isShutdownRequest(value:unknown): value is ShutdownRequest {
+	return typeof value === "object" && value !== null &&
+		"type" in value && value.type === "silens-shutdown" &&
+		"time" in value && typeof value.time === "number" && Number.isSafeInteger(value.time) && value.time >= 0;
+}
+
+export function writeHeartbeatPort(ns:NS, message:unknown): "written" | "cleared" | "shutdown" | "full" {
+	if (ns.port.tryWrite(HEARTBEAT_PORT, message)) return "written";
+	while (!ns.port.isEmpty(HEARTBEAT_PORT)) {
+		if (isShutdownRequest(ns.port.peek(HEARTBEAT_PORT))) return "shutdown";
+		ns.port.read(HEARTBEAT_PORT);
+	}
+	return ns.port.tryWrite(HEARTBEAT_PORT, message) ? "cleared" : "full";
+}
+
+export type CrawlerStatus = {
+	type: "silens-status";
+	host: string;
+	pid: number;
+	time: number;
+	depth: number;
+	nearby: number;
+	activity: { target:string, model:string, attmpt:string } | null;
+};
+
+export function isCrawlerStatus(value:unknown): value is CrawlerStatus {
+	if (typeof value !== "object" || value === null ||
+		!("type" in value) || value.type !== "silens-status" ||
+		!("host" in value) || typeof value.host !== "string" || !value.host ||
+		!("pid" in value) || typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0 ||
+		!("time" in value) || typeof value.time !== "number" || !Number.isSafeInteger(value.time) || value.time < 0 ||
+		!("depth" in value) || typeof value.depth !== "number" || !Number.isFinite(value.depth) ||
+		!("nearby" in value) || typeof value.nearby !== "number" || !Number.isSafeInteger(value.nearby) || value.nearby < 0 ||
+		!("activity" in value)) return false;
+	const activity = value.activity;
+	return activity === null || (typeof activity === "object" && activity !== null &&
+		"target" in activity && typeof activity.target === "string" &&
+		"model" in activity && typeof activity.model === "string" &&
+		"attmpt" in activity && typeof activity.attmpt === "string");
+}
 
 export type LogEntry = { time:number, message:string };
 export type LogBatch = {

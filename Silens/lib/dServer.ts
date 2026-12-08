@@ -1,24 +1,44 @@
-import { combinations, getAuthFeedback, getBaseConversionCandidate, getCandidates, getLockAlphabet, getNumericRange, getRomanNumeralCandidates, getRomanRange, isPasswordClue, primesWithLength, parsePasswordClue, permutations, prioritizeClueCandidates } from "./helpers.ts";
-import type { PasswordClue } from "./helpers.ts";
-import { Buffer, LOG_PORT } from "./buffer.ts";
-import { HEARTBEAT_PORT } from "../heartbeat.ts";
+import { combinations, getAuthFeedback, getBaseConversionCandidate, getCandidates, getLockAlphabet, getMastermindCandidate, getNumericRange, getRomanNumeralCandidates, getRomanRange, isPasswordClue, primesWithLength, parsePasswordClue, permutations, prioritizeClueCandidates, percentBar } from "./helpers.ts";
+import type { MastermindFeedback, PasswordClue } from "./helpers.ts";
+import { Buffer, HEARTBEAT_PORT, LOG_PORT, STATUS_FILE, writeHeartbeatPort } from "./buffer.ts";
+import type { CrawlerStatus } from "./buffer.ts";
+import { parseSavedPassword, passwordFile } from "./passwords.ts";
+import { labCheck } from "./lab.ts";
 
 type AttemptResult = "success" | "wrong" | "retry";
 type CandidateResult = "success" | "retry" | "exhausted" | "limit";
+type MastermindState = { next:number, found:number, counts:Map<string, number>, feedback:MastermindFeedback[] };
 type ServerState = {
 	signature: string;
+	model: string;
 	failed: Set<string>;
 	digits: Set<string>;
 	password?: string;
 	range?: [number, number];
 	factor?: { product:number, divisor:number };
 	lock?: { chars:(string | undefined)[], next:number };
+	mastermind?: MastermindState;
 };
 
 const MAX_ATTEMPTS = 64;
 const PRIME_FIRST_MAX_LENGTH = 4;
 const CHARISMA_RETRY_DELAY = 5 * 60 * 1000;
 const CLUE_FILE = "/Silens/password-hints.txt";
+
+function formatCacheReward(result:CacheResult): string {
+	const rewards:string[] = [];
+	if (result.money !== undefined) rewards.push(`$${result.money.toLocaleString("en-US")}`);
+	if (result.programName) rewards.push(`Program: ${result.programName}`);
+	if (result.stockSymbol && result.stockShares !== undefined) rewards.push(`${result.stockShares.toLocaleString("en-US")} shares of ${result.stockSymbol}`);
+	if (result.wseAccount) rewards.push("WSE account");
+	if (result.tixApiAccess) rewards.push("TIX API access");
+	if (result.fourSigmaData) rewards.push("4S Market Data");
+	if (result.augmentationName) rewards.push(`Augmentation: ${result.augmentationName}`);
+	if (result.dataFilePaths?.length) rewards.push(`Data: ${result.dataFilePaths.join(", ")}`);
+	if (result.contractFilePaths?.length) rewards.push(`Contracts: ${result.contractFilePaths.join(", ")}`);
+	if (result.karmaLoss) rewards.push(`Karma lost: ${result.karmaLoss}`);
+	return rewards.join("; ") || result.message || "No reward details reported";
+}
 
 export class DarkServer {
     public password: string | number = ""
@@ -27,6 +47,10 @@ export class DarkServer {
 	private connectionDepths = new Map<string, number>()
 	private clueFiles = new Map<string, string>()
 	private reportedConnections = false
+	private dashboardActive = false
+	private statusTime = 0
+	private statusWriteFailed = false
+	private activity: CrawlerStatus["activity"] = null
 	public errors: string[] = []
 	private buffer: Buffer = new Buffer()
     private constructor(
@@ -63,7 +87,24 @@ export class DarkServer {
 			if (Date.now() >= retryAt) this.charismaRetryAt.delete(server)
 		}
 		this.details = details
+		this.publishStatus(ns)
     }
+
+	private publishStatus(ns:NS): void {
+		if (!this.dashboardActive) return;
+		this.statusTime = Math.max(Date.now(), this.statusTime + 1);
+		const status:CrawlerStatus = {
+			type: "silens-status", host: this.server.hostname, pid: ns.pid, time: this.statusTime,
+			depth: this.details.depth, nearby: this.nearby.length, activity: this.activity,
+		};
+		ns.write(STATUS_FILE, JSON.stringify(status), "w");
+		if (!ns.port.tryWrite(LOG_PORT, status)) {
+			if (!this.statusWriteFailed) ns.print(`Dashboard status port ${LOG_PORT} is full; heartbeat will retry.`);
+			this.statusWriteFailed = true;
+		} else {
+			this.statusWriteFailed = false;
+		}
+	}
 
 	private reportConnections(ns:NS, nearby:string[], details:DarknetServerDetails): void {
 		const current = new Set(nearby)
@@ -115,31 +156,31 @@ export class DarkServer {
 			return true;
 		}
 		const retryAt = this.charismaRetryAt.get(server);
-		if (retryAt !== undefined) {
-			if (Date.now() < retryAt) return false;
-			this.charismaRetryAt.delete(server);
-		}
+		const coolingDown = retryAt !== undefined && Date.now() < retryAt;
+		if (retryAt !== undefined && !coolingDown) this.charismaRetryAt.delete(server);
 		if (state.password === undefined) {
 			const cached = this.readPassword(ns, server);
 			if (cached === false) return false;
 			if (cached !== undefined && !state.failed.has(cached)) state.password = cached;
 		}
 		if (state.password !== undefined) {
-			const result = await this.restoreSession(ns, server, state.password, state);
+			const result = await this.restoreSession(ns, server, state.password, state, !coolingDown);
 			if (result !== "wrong") return result === "success";
 			const rejected = state.password;
 			this.states.delete(server);
 			state = this.getState(server, details);
 			state.failed.add(rejected);
 		}
+		if (coolingDown) return false;
 		this.buffer.push(`${server}: solving ${details.modelId}`);
 		return this.solvePassword(ns, server, details, state);
     }
 
-	private async restoreSession(ns:NS, server:string, password:string, state:ServerState): Promise<AttemptResult> {
+	private async restoreSession(ns:NS, server:string, password:string, state:ServerState, allowAuthentication = true): Promise<AttemptResult> {
 		if (password.length <= 100) {
 			const session = ns.dnet.connectToSession(server, password);
 			if (session.success) {
+				state.password = password;
 				this.password = password;
 				this.buffer.push(`${server}: restored session`);
 				return "success";
@@ -149,39 +190,26 @@ export class DarkServer {
 				return "retry";
 			}
 		}
-		return this.authenticate(ns, server, password, state);
-	}
-
-	private passwordFile(server:string): string {
-		return `/Silens/passwords/${encodeURIComponent(server)}.txt`;
+		return allowAuthentication ? this.authenticateCandidate(ns, server, password, state) : "retry";
 	}
 
 	private readPassword(ns:NS, server:string): string | undefined | false {
-		const file = this.passwordFile(server);
+		const file = passwordFile(server);
 		if (!ns.fileExists(file, "home")) return undefined;
 		if (ns.getHostname() !== "home" && !ns.scp(file, ns.getHostname(), "home")) {
 			this.reportFailure(ns, server, "Failed to copy saved password from home");
 			return false;
 		}
-		let saved:unknown;
-		try {
-			saved = JSON.parse(ns.read(file));
-		} catch (error) {
-			if (!(error instanceof SyntaxError)) throw error;
+		const saved = parseSavedPassword(ns.read(file), server);
+		if (saved === undefined) {
 			this.reportFailure(ns, server, "Invalid saved password file");
 			return undefined;
 		}
-		if (typeof saved !== "object" || saved === null ||
-			!("host" in saved) || saved.host !== server ||
-			!("password" in saved) || typeof saved.password !== "string") {
-			this.reportFailure(ns, server, "Invalid saved password file");
-			return undefined;
-		}
-		return saved.password;
+		return saved;
 	}
 
 	private savePassword(ns:NS, server:string, password:string): void {
-		const file = this.passwordFile(server);
+		const file = passwordFile(server);
 		ns.write(file, JSON.stringify({ host: server, password }), "w");
 		if (ns.getHostname() !== "home" && !ns.scp(file, "home")) {
 			this.reportFailure(ns, server, "Failed to save password to home");
@@ -247,7 +275,7 @@ export class DarkServer {
 		const signature = JSON.stringify([details.modelId, details.passwordFormat, details.passwordLength, details.passwordHint, details.data]);
 		let state = this.states.get(server);
 		if (!state || state.signature !== signature) {
-			state = { signature, failed: new Set<string>(), digits: new Set<string>() };
+			state = { signature, model: details.modelId, failed: new Set<string>(), digits: new Set<string>() };
 			this.states.set(server, state);
 		}
 		return state;
@@ -302,6 +330,8 @@ export class DarkServer {
 				return (await this.tryCandidates(ns, server, ["a".repeat(length * 2)], state)) === "success";
 			case "NIL":
 				return this.sequentialLockBreak(ns, server, length, details.passwordFormat, state);
+			case "DeepGreen":
+				return this.solveMastermind(ns, server, length, details.passwordFormat, state);
 			default:
 				if (details.passwordFormat === "numeric") {
 					const clues = this.readClues(ns)?.filter((clue) => clue.target === server) ?? [];
@@ -327,9 +357,34 @@ export class DarkServer {
 	}
 
 	private async authenticate(ns:NS, server:string, candidate:string, state:ServerState): Promise<AttemptResult> {
+		const details = ns.dnet.getServerDetails(server);
+		if (details.hasSession) {
+			if (state.password !== undefined) this.password = state.password;
+			return "success";
+		}
+		const saved = this.readPassword(ns, server);
+		if (saved === false) return "retry";
+		if (saved !== undefined && !state.failed.has(saved)) {
+			const result = await this.restoreSession(ns, server, saved, state);
+			if (result !== "wrong") return result;
+			state.failed.add(saved);
+			if (saved === candidate) return "wrong";
+		}
+		return this.authenticateCandidate(ns, server, candidate, state);
+	}
+
+	private async authenticateCandidate(ns:NS, server:string, candidate:string, state:ServerState): Promise<AttemptResult> {
 		for (let retry = 0; retry < 3; retry++) {
 			this.buffer.push(`${server}: attempting ${candidate}`);
-			const result = await ns.dnet.authenticate(server, candidate);
+			this.activity = { target: server, model: state.model, attmpt: candidate };
+			this.publishStatus(ns);
+			let result:Awaited<ReturnType<NS["dnet"]["authenticate"]>>;
+			try {
+				result = await ns.dnet.authenticate(server, candidate);
+			} finally {
+				this.activity = null;
+				this.publishStatus(ns);
+			}
 			if (result.success) {
 				state.password = candidate;
 				this.password = candidate;
@@ -440,6 +495,43 @@ export class DarkServer {
 		return (await this.tryCandidates(ns, server, combinations([...state.digits], length), state)) === "success";
 	}
 
+	private async solveMastermind(ns:NS, server:string, length:number, format:string, state:ServerState): Promise<boolean> {
+		const alphabet = getLockAlphabet(format);
+		if (!alphabet) return this.reportFailure(ns, server, `Unsupported password format ${format}`);
+		const puzzle:MastermindState = state.mastermind ??= { next: 0, found: 0, counts: new Map(), feedback: [] };
+		for (let count = 0; count < MAX_ATTEMPTS; count++) {
+			const probing = puzzle.found < length;
+			if (probing && puzzle.next >= alphabet.length) {
+				return this.reportFailure(ns, server, "Mastermind feedback did not account for every character");
+			}
+			const candidate = probing ? alphabet[puzzle.next].repeat(length)
+				: getMastermindCandidate(puzzle.counts, puzzle.feedback, state.failed);
+			if (candidate === undefined) return this.reportFailure(ns, server, "No password matches the Mastermind feedback");
+			const result = await this.authenticate(ns, server, candidate, state);
+			if (result === "success") return true;
+			if (result === "retry") return false;
+			const feedback = await this.getFeedback(ns, server, candidate);
+			if (feedback === undefined) return false;
+			const parsed = /^(\d+),(\d+)$/.exec(feedback);
+			if (!parsed) return this.reportFailure(ns, server, `Unrecognized Mastermind feedback: ${feedback}`);
+			const exact = Number(parsed[1]);
+			const misplaced = Number(parsed[2]);
+			if (exact >= length || exact + misplaced > length ||
+				(probing ? misplaced !== 0 || puzzle.found + exact > length : exact + misplaced !== length)) {
+				return this.reportFailure(ns, server, `Invalid Mastermind feedback: ${feedback}`);
+			}
+			if (probing) {
+				if (exact) puzzle.counts.set(alphabet[puzzle.next], exact);
+				puzzle.found += exact;
+				puzzle.next++;
+			} else {
+				puzzle.feedback.push({ guess: candidate, exact });
+			}
+			state.failed.add(candidate);
+		}
+		return false;
+	}
+
 	private async sequentialLockBreak(ns:NS, server:string, length:number, format:string, state:ServerState): Promise<boolean> {
 		const alphabet = getLockAlphabet(format);
 		if (!alphabet) return this.reportFailure(ns, server, `Unsupported password format ${format}`);
@@ -504,9 +596,10 @@ export class DarkServer {
 				let pid = ns.exec(this.script[0], server, { preventDuplicates: true });
 				if (pid === 0 && ns.getScriptRam(this.script[0], server) > ns.getServerMaxRam(server) - ns.dnet.getBlockedRam(server)) {
 					this.buffer.push(`${server}: reallocating blocked RAM`);
-					const freeRam = await ns.dnet.memoryReallocation(server);
-					if (freeRam.success) pid = ns.exec(this.script[0], server, { preventDuplicates: true });
-					else this.reportFailure(ns, server, `Memory reallocation failed: ${freeRam.message}`);
+					if (await this.freeBlockedRam(ns, server)) {
+						if (ns.isRunning(this.script[0], server)) continue;
+						pid = ns.exec(this.script[0], server, { preventDuplicates: true });
+					}
 				}
 				if (pid === 0) this.reportFailure(ns, server, "Failed to execute script");
 				else this.buffer.push(`${server}: executed ${this.script[0]} (PID ${pid})`);
@@ -528,7 +621,7 @@ export class DarkServer {
 		for (const file of ns.ls()) {
 			if (file.includes(".cache")) {
 				const result = ns.dnet.openCache(file)
-				if (result.success) this.buffer.push(`Opened cache ${file}`)
+				if (result.success) this.buffer.push(`Opened cache ${file}: ${formatCacheReward(result)}`)
 				else this.reportFailure(ns, ns.getHostname(), `Failed to open cache ${file}: ${result.message}`)
 			}
 		}
@@ -542,17 +635,65 @@ export class DarkServer {
 		return this.buffer.getBuffer();
 	}
 
-	private ensureHeartbeat(ns:NS): void {
+	private async freeBlockedRam(ns:NS, server:string): Promise<boolean> {
+		if (!ns.dnet.getServerDetails(server).isOnline) {
+			return this.reportFailure(ns, server, "Cannot free RAM: server is offline");
+		}
+		let blockedRam = ns.dnet.getBlockedRam(server);
+		if (blockedRam <= 0) {
+			this.buffer.push(`${server}: RAM already unblocked`);
+			return true;
+		}
+		const maxRam = ns.getServerMaxRam(server);
+		if (maxRam <= 0 || blockedRam > maxRam) {
+			return this.reportFailure(ns, server, "Cannot show blocked RAM: invalid server capacity");
+		}
+		this.buffer.push(`Freeing blocked RAM: ${percentBar(blockedRam / maxRam)} blocked (${server})`);
+		while (blockedRam > 0) {
+			const res = await ns.dnet.memoryReallocation(server);
+			if (!res.success) {
+				if (res.code === 454 && ns.dnet.getServerDetails(server).isOnline && ns.dnet.getBlockedRam(server) <= 0) {
+					this.buffer.push(`${server}: RAM freed`);
+					return true;
+				}
+				return this.reportFailure(ns, server, `Memory reallocation failed: ${res.code} ${res.message}`);
+			}
+			if (!ns.dnet.getServerDetails(server).isOnline) {
+				return this.reportFailure(ns, server, "Memory reallocation stopped: server went offline");
+			}
+			const remaining = ns.dnet.getBlockedRam(server);
+			if (remaining >= blockedRam) {
+				return this.reportFailure(ns, server, "Memory reallocation made no progress");
+			}
+			blockedRam = remaining;
+			this.buffer.push(`Freeing blocked RAM: ${percentBar(blockedRam / maxRam)} blocked (${server})`);
+		}
+		this.buffer.push(`${server}: RAM freed`);
+		return true;
+	}
+
+	private async ensureHeartbeat(ns:NS): Promise<void> {
 		const script = "Silens/heartbeat.ts";
 		const host = this.server.hostname;
 		if (ns.isRunning(script, host, host)) return;
 		const pid = ns.exec(script, host, { preventDuplicates: true }, host);
-		if (pid === 0) this.reportFailure(ns, host, "Failed to start heartbeat");
+		if (pid === 0) {
+			if (ns.dnet.getBlockedRam(host) > 0) {
+				const res = await ns.dnet.memoryReallocation(host);
+				if (res.success) {
+					const pid = ns.exec(script, host, { preventDuplicates: true }, host);
+					if (pid == 0) this.reportFailure(ns, host, "Failed to start heartbeat");
+					return;
+				}
+			}
+		}
 		else {
 			this.buffer.push(`Heartbeat started (ID ${pid})`);
-			if (!ns.port.tryWrite(HEARTBEAT_PORT, {
+			const result = writeHeartbeatPort(ns, {
 				type: "silens-heartbeat-start", host, id: pid, time: Date.now(),
-			})) this.reportFailure(ns, host, `Failed to register heartbeat: port ${HEARTBEAT_PORT} is full`);
+			});
+			if (result === "cleared") this.buffer.push(`Heartbeat port ${HEARTBEAT_PORT} was full; cleared queued messages`);
+			else if (result === "full") this.reportFailure(ns, host, `Failed to register heartbeat: port ${HEARTBEAT_PORT} is full`);
 		}
 	}
 
@@ -561,14 +702,24 @@ export class DarkServer {
 			type: "silens-log", host: ns.getHostname(), pid: ns.pid, entries, dropped,
 		}))
 		this.buffer.push(`Crawler started from ${this.from}`)
+		this.dashboardActive = true
 		this.refresh(ns)
 		this.openCaches(ns)
+		await labCheck(ns, this.server.hostname)
+		let timeStart = Date.now()
 		while (true) {
-			this.ensureHeartbeat(ns)
-			this.collectClues(ns)
-			await this.spread(ns)
+			if (Date.now() - timeStart > 5000) {
+				timeStart = Date.now()
+				await this.ensureHeartbeat(ns)
+				this.collectClues(ns)
+				await this.spread(ns)
+			}
+			const phishing = await ns.dnet.phishingAttack()
+			if (phishing.success) this.buffer.push(phishing.message)
+			else if (phishing.code !== 455) this.reportFailure(ns, ns.getHostname(), `Phishing failed: ${phishing.code} ${phishing.message}`)
+			this.openCaches(ns)
 			this.buffer.flush()
-			await ns.sleep(5000)
+			await ns.sleep(100)
 		}
 	}
 
