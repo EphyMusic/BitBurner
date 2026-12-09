@@ -140,13 +140,13 @@ async function shutdown(ns:NS, request:ShutdownRequest, states:Map<string, Heart
 		if (!acknowledged.has(host)) fallback.add(host);
 	}
 	if (!acknowledged.has("darkweb")) fallback.add("darkweb");
-	const attempted:string[] = [];
+	const triedHosts:string[] = [];
 	for (const host of fallback) {
 		if (!ns.dnet.isDarknetServer(host)) continue;
 		ns.killall(host);
-		attempted.push(host);
+		triedHosts.push(host);
 	}
-	if (attempted.length) ns.tprint(`Darknet reset: direct cleanup attempted on ${attempted.join(", ")} (no heartbeat acknowledgement).`);
+	if (triedHosts.length) ns.tprint(`Darknet reset: direct cleanup tried on ${triedHosts.join(", ")} (no heartbeat acknowledgement).`);
 	ns.tprint(`Darknet reset finished: ${acknowledged.size} heartbeat server(s) acknowledged. Servers without heartbeats may still be running scripts.`);
 }
 
@@ -198,7 +198,7 @@ function renderDashboard(ns:NS, states:Map<string, HeartbeatState>, dashboard:Ma
 			? `${displayText(activity.target)} (${displayText(activity.model)}): ${displayText(JSON.stringify(activity.attmpt))}`
 			: entry.status ? colored("Idle", "rgb(255, 255, 50)") : "Unknown";
 		const message = entry.event?.message;
-		const event = message && (!activity || message !== `${activity.target}: attempting ${activity.attmpt}`)
+		const event = message && (!activity || message !== `${activity.target}: trying ${activity.attmpt}`)
 			? colorLog(formatEvent(message)) : "";
 		const dropped = entry.dropped ? colorLog(`${entry.dropped} log entries dropped`) : "";
 		const details = [status, event, dropped].filter(Boolean);
@@ -245,7 +245,6 @@ export async function main(ns:NS) {
 		"Silens/lib/helpers.ts",
 		"Silens/lib/buffer.ts",
 		"Silens/lib/passwords.ts",
-		"Silens/lib/lab.ts",
 		"Silens/heartbeat.ts"
 	]
 	if (!ns.fileExists("DarkscapeNavigator.exe")) {

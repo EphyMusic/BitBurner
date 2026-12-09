@@ -3,27 +3,64 @@ import type { MastermindFeedback, PasswordClue } from "./helpers.ts";
 import { Buffer, HEARTBEAT_PORT, LOG_PORT, STATUS_FILE, writeHeartbeatPort } from "./buffer.ts";
 import type { CrawlerStatus } from "./buffer.ts";
 import { parseSavedPassword, passwordFile } from "./passwords.ts";
-import { labCheck } from "./lab.ts";
 
-type AttemptResult = "success" | "wrong" | "retry";
+type AttmptResult = "success" | "wrong" | "retry";
 type CandidateResult = "success" | "retry" | "exhausted" | "limit";
 type MastermindState = { next:number, found:number, counts:Map<string, number>, feedback:MastermindFeedback[] };
+type SpiceLevelState = { guess:string[], score?:number, position:number, next:number };
+type LabDirection = "north" | "east" | "south" | "west";
+type LabyrinthReport = {
+	success: true;
+	coords: [number, number];
+	north: boolean;
+	east: boolean;
+	south: boolean;
+	west: boolean;
+};
+type LabyrinthState = { visited:Set<string>, path:string[], pathDirections:LabDirection[] };
 type ServerState = {
 	signature: string;
 	model: string;
 	failed: Set<string>;
 	digits: Set<string>;
+	authFeedback?: { candidate:string, value:string };
 	password?: string;
 	range?: [number, number];
 	factor?: { product:number, divisor:number };
 	lock?: { chars:(string | undefined)[], next:number };
 	mastermind?: MastermindState;
+	spiceLevel?: SpiceLevelState;
+	labyrinth?: LabyrinthState;
 };
 
-const MAX_ATTEMPTS = 64;
+const MAX_ATTMPTS = 64;
 const PRIME_FIRST_MAX_LENGTH = 4;
 const CHARISMA_RETRY_DELAY = 5 * 60 * 1000;
 const CLUE_FILE = "/Silens/password-hints.txt";
+const LAB_DIRECTIONS:LabDirection[] = ["north", "east", "south", "west"];
+const LAB_MOVES:Record<LabDirection, { dx:number, dy:number, opposite:LabDirection }> = {
+	north: { dx: 0, dy: -2, opposite: "south" },
+	east: { dx: 2, dy: 0, opposite: "west" },
+	south: { dx: 0, dy: 2, opposite: "north" },
+	west: { dx: -2, dy: 0, opposite: "east" },
+};
+
+function isLabyrinthReport(value:unknown): value is LabyrinthReport {
+	return typeof value === "object" && value !== null &&
+		"success" in value && value.success === true &&
+		"coords" in value && Array.isArray(value.coords) && value.coords.length === 2 &&
+		value.coords.every((coord:unknown) => typeof coord === "number" && Number.isSafeInteger(coord)) &&
+		LAB_DIRECTIONS.every((direction) => direction in value && typeof value[direction] === "boolean");
+}
+
+function getSpiceScore(feedback:string, length:number): number | undefined {
+	const [peppers, reportedLength, ...extra] = feedback.split("/");
+	if (extra.length || reportedLength !== String(length) || !peppers) return undefined;
+	if (peppers === "0") return 0;
+	if (peppers.split("🌶️").join("") !== "") return undefined;
+	const score = peppers.split("🌶️").length - 1;
+	return score <= length ? score : undefined;
+}
 
 function formatCacheReward(result:CacheResult): string {
 	const rewards:string[] = [];
@@ -176,7 +213,7 @@ export class DarkServer {
 		return this.solvePassword(ns, server, details, state);
     }
 
-	private async restoreSession(ns:NS, server:string, password:string, state:ServerState, allowAuthentication = true): Promise<AttemptResult> {
+	private async restoreSession(ns:NS, server:string, password:string, state:ServerState, allowAuthentication = true): Promise<AttmptResult> {
 		if (password.length <= 100) {
 			const session = ns.dnet.connectToSession(server, password);
 			if (session.success) {
@@ -289,6 +326,8 @@ export class DarkServer {
 		switch (modelId) {
 			case "ZeroLogon":
 				return false;
+			case "(The Labyrinth)":
+				return this.solveLabyrinth(ns, server, state);
 			case "DeskMemo_3.1":
 				return (await this.tryCandidates(ns, server, getCandidates(hint, length), state)) === "success";
 			case "CloudBlare(tm)": {
@@ -332,6 +371,8 @@ export class DarkServer {
 				return this.sequentialLockBreak(ns, server, length, details.passwordFormat, state);
 			case "DeepGreen":
 				return this.solveMastermind(ns, server, length, details.passwordFormat, state);
+			case "RateMyPix.Auth":
+				return this.solveSpiceLevel(ns, server, length, details.passwordFormat, state);
 			default:
 				if (details.passwordFormat === "numeric") {
 					const clues = this.readClues(ns)?.filter((clue) => clue.target === server) ?? [];
@@ -356,7 +397,8 @@ export class DarkServer {
 		return clues ? prioritizeClueCandidates(candidates, clues.filter((clue) => clue.target === server)) : candidates;
 	}
 
-	private async authenticate(ns:NS, server:string, candidate:string, state:ServerState): Promise<AttemptResult> {
+	private async authenticate(ns:NS, server:string, candidate:string, state:ServerState): Promise<AttmptResult> {
+		state.authFeedback = undefined;
 		const details = ns.dnet.getServerDetails(server);
 		if (details.hasSession) {
 			if (state.password !== undefined) this.password = state.password;
@@ -373,9 +415,9 @@ export class DarkServer {
 		return this.authenticateCandidate(ns, server, candidate, state);
 	}
 
-	private async authenticateCandidate(ns:NS, server:string, candidate:string, state:ServerState): Promise<AttemptResult> {
+	private async authenticateCandidate(ns:NS, server:string, candidate:string, state:ServerState): Promise<AttmptResult> {
 		for (let retry = 0; retry < 3; retry++) {
-			this.buffer.push(`${server}: attempting ${candidate}`);
+			this.buffer.push(`${server}: trying ${candidate}`);
 			this.activity = { target: server, model: state.model, attmpt: candidate };
 			this.publishStatus(ns);
 			let result:Awaited<ReturnType<NS["dnet"]["authenticate"]>>;
@@ -386,13 +428,20 @@ export class DarkServer {
 				this.publishStatus(ns);
 			}
 			if (result.success) {
-				state.password = candidate;
-				this.password = candidate;
-				this.savePassword(ns, server, candidate);
+				const password = state.model === "(The Labyrinth)" && typeof result.data === "string"
+					? result.data
+					: candidate;
+				state.authFeedback = undefined;
+				state.password = password;
+				this.password = password;
+				this.savePassword(ns, server, password);
 				this.buffer.push(`${server}: authentication succeeded`);
 				return "success";
 			}
 			if (result.code === 401) {
+				state.authFeedback = typeof result.data === "string"
+					? { candidate, value: result.data }
+					: undefined;
 				this.buffer.push(`${server}: candidate rejected`);
 				return "wrong";
 			}
@@ -406,10 +455,10 @@ export class DarkServer {
 	}
 
 	private async tryCandidates(ns:NS, server:string, candidates:Iterable<string>, state:ServerState): Promise<CandidateResult> {
-		let attempts = 0;
+		let attmpts = 0;
 		for (const candidate of candidates) {
 			if (state.failed.has(candidate)) continue;
-			if (attempts++ >= MAX_ATTEMPTS) return "limit";
+			if (attmpts++ >= MAX_ATTMPTS) return "limit";
 			const result = await this.authenticate(ns, server, candidate, state);
 			if (result === "success" || result === "retry") return result;
 			state.failed.add(candidate);
@@ -417,7 +466,13 @@ export class DarkServer {
 		return "exhausted";
 	}
 
-	private async getFeedback(ns:NS, server:string, candidate:string): Promise<string | undefined> {
+	private async getFeedback(ns:NS, server:string, candidate:string, state:ServerState): Promise<string | undefined> {
+		const authFeedback = state.authFeedback;
+		state.authFeedback = undefined;
+		if (authFeedback?.candidate === candidate) {
+			this.buffer.push(`${server}: feedback ${authFeedback.value}`);
+			return authFeedback.value;
+		}
 		this.buffer.push(`${server}: reading authentication feedback`);
 		const result = await ns.dnet.heartbleed(server, { peek: true, logsToCapture: 10 });
 		if (!result.success) {
@@ -432,13 +487,13 @@ export class DarkServer {
 
 	private async solveRange(ns:NS, server:string, state:ServerState, initial:[number, number], roman:boolean): Promise<boolean> {
 		state.range ??= initial;
-		for (let count = 0; count < MAX_ATTEMPTS && state.range[0] <= state.range[1]; count++) {
+		for (let count = 0; count < MAX_ATTMPTS && state.range[0] <= state.range[1]; count++) {
 			const [low, high] = state.range;
 			const candidate = String(low + Math.floor((high - low) / 2));
 			const result = await this.authenticate(ns, server, candidate, state);
 			if (result === "success") return true;
 			if (result === "retry") return false;
-			const feedback = await this.getFeedback(ns, server, candidate);
+			const feedback = await this.getFeedback(ns, server, candidate, state);
 			if (feedback === undefined) return false;
 			if (roman ? /PARUM BREVIS/i.test(feedback) : /\bhigher\b/i.test(feedback)) {
 				state.range = [Number(candidate) + 1, high];
@@ -459,12 +514,12 @@ export class DarkServer {
 		}
 		const limit = 10 ** length - 1;
 		const factor = state.factor ??= { product: 1, divisor: 1 };
-		for (let count = 0; count < MAX_ATTEMPTS && factor.divisor <= Math.floor(limit / factor.product); count++) {
+		for (let count = 0; count < MAX_ATTMPTS && factor.divisor <= Math.floor(limit / factor.product); count++) {
 			const candidate = String(factor.product * factor.divisor);
 			const result = await this.authenticate(ns, server, candidate, state);
 			if (result === "success") return true;
 			if (result === "retry") return false;
-			const feedback = await this.getFeedback(ns, server, candidate);
+			const feedback = await this.getFeedback(ns, server, candidate, state);
 			if (feedback === undefined) return false;
 			if (feedback === "true" && factor.divisor > 1) factor.product *= factor.divisor;
 			else if (feedback !== "true" && feedback !== "false") {
@@ -495,11 +550,138 @@ export class DarkServer {
 		return (await this.tryCandidates(ns, server, combinations([...state.digits], length), state)) === "success";
 	}
 
+	private async solveSpiceLevel(ns:NS, server:string, length:number, format:string, state:ServerState): Promise<boolean> {
+		const alphabet = getLockAlphabet(format);
+		if (!alphabet) return this.reportFailure(ns, server, `Unsupported password format ${format}`);
+		const puzzle:SpiceLevelState = state.spiceLevel ??= {
+			guess: new Array<string>(length).fill(alphabet[0]),
+			position: 0,
+			next: 0,
+		};
+
+		for (let count = 0; count < MAX_ATTMPTS; count++) {
+			const complete = puzzle.position >= length;
+			let candidate:string;
+			let testedChar:string | undefined;
+			if (puzzle.score === undefined || complete) {
+				candidate = puzzle.guess.join("");
+			} else {
+				while (puzzle.next < alphabet.length && alphabet[puzzle.next] === puzzle.guess[puzzle.position]) {
+					puzzle.next++;
+				}
+				if (puzzle.next >= alphabet.length) {
+					return this.reportFailure(ns, server, `No RateMyPix character matched position ${puzzle.position + 1}`);
+				}
+				testedChar = alphabet[puzzle.next];
+				const attmpt = [...puzzle.guess];
+				attmpt[puzzle.position] = testedChar;
+				candidate = attmpt.join("");
+			}
+
+			const result = await this.authenticate(ns, server, candidate, state);
+			if (result === "success") return true;
+			if (result === "retry") return false;
+			state.failed.add(candidate);
+			if (complete) return this.reportFailure(ns, server, "RateMyPix rejected a fully matched password");
+
+			const feedback = await this.getFeedback(ns, server, candidate, state);
+			if (feedback === undefined) return false;
+			const score = getSpiceScore(feedback, length);
+			if (score === undefined) return this.reportFailure(ns, server, `Invalid RateMyPix feedback: ${feedback}`);
+			if (score === length) return this.reportFailure(ns, server, "RateMyPix rejected a fully matched password");
+
+			if (puzzle.score === undefined) {
+				puzzle.score = score;
+				continue;
+			}
+			const change = score - puzzle.score;
+			if (Math.abs(change) > 1) {
+				return this.reportFailure(ns, server, `Unexpected RateMyPix score change: ${puzzle.score} -> ${score}`);
+			}
+			if (change > 0) {
+				if (testedChar === undefined) return this.reportFailure(ns, server, "Missing RateMyPix test character");
+				puzzle.guess[puzzle.position] = testedChar;
+				puzzle.score = score;
+				puzzle.position++;
+				puzzle.next = 0;
+			} else if (change < 0) {
+				puzzle.position++;
+				puzzle.next = 0;
+			} else {
+				puzzle.next++;
+			}
+		}
+		return false;
+	}
+
+	private async solveLabyrinth(ns:NS, server:string, state:ServerState): Promise<boolean> {
+		if (!ns.dnet.getServerDetails(server).isConnectedToCurrentServer) {
+			return this.reportFailure(ns, server, "Labyrinth navigation requires a direct connection");
+		}
+		const maze:LabyrinthState = state.labyrinth ??= { visited: new Set(), path: [], pathDirections: [] };
+		let reportResult = await ns.dnet.labreport();
+
+		while (true) {
+			if (!reportResult.success) return this.reportFailure(ns, server, `Labyrinth report failed: ${reportResult.message}`);
+			if (!isLabyrinthReport(reportResult)) return this.reportFailure(ns, server, "Invalid labyrinth report");
+			const report = reportResult;
+			const [x, y] = report.coords;
+			const currentKey = `${x},${y}`;
+			if (maze.path.length === 0) maze.path.push(currentKey);
+			else if (maze.path[maze.path.length - 1] !== currentKey) {
+				return this.reportFailure(ns, server, `Unexpected labyrinth position ${currentKey}`);
+			}
+			maze.visited.add(currentKey);
+
+			let direction = LAB_DIRECTIONS.find((candidate) => {
+				if (!report[candidate]) return false;
+				const move = LAB_MOVES[candidate];
+				return !maze.visited.has(`${x + move.dx},${y + move.dy}`);
+			});
+			const backtracking = direction === undefined;
+			if (backtracking) {
+				if (maze.path.length <= 1) return this.reportFailure(ns, server, "Labyrinth exploration found no remaining paths");
+				const lastDirection = maze.pathDirections[maze.pathDirections.length - 1];
+				if (lastDirection === undefined) return this.reportFailure(ns, server, "Invalid labyrinth exploration path");
+				direction = LAB_MOVES[lastDirection].opposite;
+			}
+			if (direction === undefined) return this.reportFailure(ns, server, "No labyrinth direction selected");
+
+			const move = LAB_MOVES[direction];
+			const expectedKey = `${x + move.dx},${y + move.dy}`;
+			const result = await this.authenticate(ns, server, direction, state);
+			if (result === "success") {
+				this.buffer.push(`${server}: labyrinth solved`);
+				return true;
+			}
+
+			const nextReportResult = await ns.dnet.labreport();
+			if (!nextReportResult.success) {
+				return this.reportFailure(ns, server, `Labyrinth report failed: ${nextReportResult.message}`);
+			}
+			if (!isLabyrinthReport(nextReportResult)) return this.reportFailure(ns, server, "Invalid labyrinth report");
+			const nextKey = `${nextReportResult.coords[0]},${nextReportResult.coords[1]}`;
+			if (result === "retry" && nextKey === currentKey) return false;
+			if (nextKey !== expectedKey) {
+				return this.reportFailure(ns, server, `Labyrinth move ${direction} ended at ${nextKey}, expected ${expectedKey}`);
+			}
+
+			if (backtracking) {
+				maze.path.pop();
+				maze.pathDirections.pop();
+			} else {
+				maze.path.push(expectedKey);
+				maze.pathDirections.push(direction);
+			}
+			reportResult = nextReportResult;
+		}
+	}
+
 	private async solveMastermind(ns:NS, server:string, length:number, format:string, state:ServerState): Promise<boolean> {
 		const alphabet = getLockAlphabet(format);
 		if (!alphabet) return this.reportFailure(ns, server, `Unsupported password format ${format}`);
 		const puzzle:MastermindState = state.mastermind ??= { next: 0, found: 0, counts: new Map(), feedback: [] };
-		for (let count = 0; count < MAX_ATTEMPTS; count++) {
+		for (let count = 0; count < MAX_ATTMPTS; count++) {
 			const probing = puzzle.found < length;
 			if (probing && puzzle.next >= alphabet.length) {
 				return this.reportFailure(ns, server, "Mastermind feedback did not account for every character");
@@ -510,7 +692,7 @@ export class DarkServer {
 			const result = await this.authenticate(ns, server, candidate, state);
 			if (result === "success") return true;
 			if (result === "retry") return false;
-			const feedback = await this.getFeedback(ns, server, candidate);
+			const feedback = await this.getFeedback(ns, server, candidate, state);
 			if (feedback === undefined) return false;
 			const parsed = /^(\d+),(\d+)$/.exec(feedback);
 			if (!parsed) return this.reportFailure(ns, server, `Unrecognized Mastermind feedback: ${feedback}`);
@@ -536,7 +718,7 @@ export class DarkServer {
 		const alphabet = getLockAlphabet(format);
 		if (!alphabet) return this.reportFailure(ns, server, `Unsupported password format ${format}`);
 		const lock = state.lock ??= { chars: new Array<string | undefined>(length).fill(undefined), next: 0 };
-		for (let count = 0; count < MAX_ATTEMPTS; count++) {
+		for (let count = 0; count < MAX_ATTMPTS; count++) {
 			const position = lock.chars.indexOf(undefined);
 			if (position < 0) return this.reportFailure(ns, server, "Every position matched but authentication failed");
 			if (lock.next >= alphabet.length) return this.reportFailure(ns, server, `No character matched position ${position + 1}`);
@@ -545,7 +727,7 @@ export class DarkServer {
 			const result = await this.authenticate(ns, server, candidate, state);
 			if (result === "success") return true;
 			if (result === "retry") return false;
-			const feedback = await this.getFeedback(ns, server, candidate);
+			const feedback = await this.getFeedback(ns, server, candidate, state);
 			if (feedback === undefined) return false;
 			const answers = feedback.split(",");
 			if (answers.length !== length || answers.some((answer) => answer !== "yes" && answer !== "yesn't")) {
@@ -705,7 +887,6 @@ export class DarkServer {
 		this.dashboardActive = true
 		this.refresh(ns)
 		this.openCaches(ns)
-		await labCheck(ns, this.server.hostname)
 		let timeStart = Date.now()
 		while (true) {
 			if (Date.now() - timeStart > 5000) {
